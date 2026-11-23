@@ -1,6 +1,12 @@
 export type Currency = 'USD' | 'EUR' | 'GBP';
 
-export type AccountType = 'USER_WALLET' | 'MERCHANT_WALLET' | 'SYSTEM_TREASURY' | 'REVENUE';
+export type AccountType =
+  | 'USER_WALLET'
+  | 'MERCHANT_WALLET'
+  | 'SYSTEM_TREASURY'
+  | 'REVENUE'
+  | 'ESCROW_HOLD'
+  | 'FX_TREASURY';
 
 export interface Account {
   id: string;
@@ -31,13 +37,52 @@ export interface LedgerEntry {
 
 export type TransactionStatus = 'POSTED' | 'REVERSED';
 
+export type TransactionReferenceType =
+  | 'TRANSFER'
+  | 'DEPOSIT'
+  | 'INVOICE_PAYMENT'
+  | 'SUBSCRIPTION_CHARGE'
+  | 'AUTHORIZATION_HOLD'
+  | 'HOLD_CAPTURE'
+  | 'HOLD_VOID'
+  | 'REFUND'
+  | 'FX_TRANSFER';
+
 export interface LedgerTransaction {
   id: string;
-  referenceType: 'TRANSFER' | 'DEPOSIT' | 'INVOICE_PAYMENT' | 'SUBSCRIPTION_CHARGE';
+  referenceType: TransactionReferenceType;
   referenceId: string;
   description: string;
   status: TransactionStatus;
   entries: LedgerEntry[];
+  createdAt: string;
+}
+
+export type HoldStatus = 'HELD' | 'CAPTURED' | 'VOIDED' | 'EXPIRED';
+
+export interface PaymentHold {
+  id: string;
+  customerAccountId: string;
+  merchantAccountId: string;
+  amount: number;
+  capturedAmount: number;
+  currency: Currency;
+  status: HoldStatus;
+  expiresAt: string;
+  captureTransactionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Refund {
+  id: string;
+  originalTransactionId: string;
+  fromAccountId: string;
+  toAccountId: string;
+  amount: number;
+  currency: Currency;
+  reason: string;
+  transactionId: string;
   createdAt: string;
 }
 

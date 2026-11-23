@@ -15,6 +15,8 @@ import type {
   WebhookDeliveryStatus,
   WebhookEndpoint,
   WebhookOutboxEvent,
+  PaymentHold,
+  Refund,
 } from '../shared/types.js';
 import type {
   CreateAccountInput,
@@ -138,6 +140,32 @@ export class SqliteStorage implements StorageAdapter {
       );
 
       CREATE INDEX IF NOT EXISTS idx_webhook_outbox_due ON webhook_outbox(status, next_attempt_at);
+
+      CREATE TABLE IF NOT EXISTS payment_holds (
+        id TEXT PRIMARY KEY,
+        customer_account_id TEXT NOT NULL REFERENCES accounts(id),
+        merchant_account_id TEXT NOT NULL REFERENCES accounts(id),
+        amount INTEGER NOT NULL CHECK(amount > 0),
+        captured_amount INTEGER NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL,
+        status TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        capture_transaction_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS refunds (
+        id TEXT PRIMARY KEY,
+        original_transaction_id TEXT NOT NULL REFERENCES transactions(id),
+        from_account_id TEXT NOT NULL REFERENCES accounts(id),
+        to_account_id TEXT NOT NULL REFERENCES accounts(id),
+        amount INTEGER NOT NULL CHECK(amount > 0),
+        currency TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        transaction_id TEXT NOT NULL REFERENCES transactions(id),
+        created_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -666,5 +694,130 @@ class SqliteTxContext implements TxContext {
           .prepare('SELECT * FROM webhook_outbox ORDER BY created_at DESC')
           .all() as Record<string, unknown>[]);
     return rows.map((r) => this.mapOutboxEvent(r));
+  }
+
+  private mapHold(row: Record<string, unknown>): PaymentHold {
+    return {
+      id: String(row.id),
+      customerAccountId: String(row.customer_account_id),
+      merchantAccountId: String(row.merchant_account_id),
+      amount: Number(row.amount),
+      capturedAmount: Number(row.captured_amount),
+      currency: row.currency as PaymentHold['currency'],
+      status: row.status as PaymentHold['status'],
+      expiresAt: String(row.expires_at),
+      captureTransactionId: row.capture_transaction_id ? String(row.capture_transaction_id) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  async createHold(input: {
+    id: string;
+    customerAccountId: string;
+    merchantAccountId: string;
+    amount: number;
+    currency: PaymentHold['currency'];
+    expiresAt: string;
+  }): Promise<PaymentHold> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO payment_holds (id, customer_account_id, merchant_account_id, amount, captured_amount, currency, status, expires_at, capture_transaction_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 0, ?, 'HELD', ?, NULL, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.customerAccountId,
+        input.merchantAccountId,
+        input.amount,
+        input.currency,
+        input.expiresAt,
+        now,
+        now,
+      );
+    return (await this.getHold(input.id))!;
+  }
+
+  async getHold(id: string): Promise<PaymentHold | null> {
+    const row = this.db.prepare('SELECT * FROM payment_holds WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapHold(row) : null;
+  }
+
+  async updateHold(
+    id: string,
+    status: PaymentHold['status'],
+    capturedAmount = 0,
+    captureTransactionId: string | null = null,
+  ): Promise<PaymentHold> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE payment_holds
+         SET status = ?, captured_amount = ?, capture_transaction_id = ?, updated_at = ?
+         WHERE id = ?`,
+      )
+      .run(status, capturedAmount, captureTransactionId, now, id);
+    return (await this.getHold(id))!;
+  }
+
+  private mapRefund(row: Record<string, unknown>): Refund {
+    return {
+      id: String(row.id),
+      originalTransactionId: String(row.original_transaction_id),
+      fromAccountId: String(row.from_account_id),
+      toAccountId: String(row.to_account_id),
+      amount: Number(row.amount),
+      currency: row.currency as Refund['currency'],
+      reason: String(row.reason),
+      transactionId: String(row.transaction_id),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  async createRefund(input: {
+    id: string;
+    originalTransactionId: string;
+    fromAccountId: string;
+    toAccountId: string;
+    amount: number;
+    currency: Refund['currency'];
+    reason: string;
+    transactionId: string;
+  }): Promise<Refund> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO refunds (id, original_transaction_id, from_account_id, to_account_id, amount, currency, reason, transaction_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.originalTransactionId,
+        input.fromAccountId,
+        input.toAccountId,
+        input.amount,
+        input.currency,
+        input.reason,
+        input.transactionId,
+        now,
+      );
+    return (await this.getRefund(input.id))!;
+  }
+
+  async getRefund(id: string): Promise<Refund | null> {
+    const row = this.db.prepare('SELECT * FROM refunds WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapRefund(row) : null;
+  }
+
+  async listRefundsForTransaction(transactionId: string): Promise<Refund[]> {
+    const rows = this.db
+      .prepare('SELECT * FROM refunds WHERE original_transaction_id = ? ORDER BY created_at ASC')
+      .all(transactionId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapRefund(r));
   }
 }

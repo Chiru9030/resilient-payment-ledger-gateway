@@ -1,11 +1,20 @@
-# Resilient Payment & Ledger Gateway Simulator
+# Resilient Payment & Ledger Gateway Simulator (v2.0)
 
 [![CI](https://github.com/Chiru9030/resilient-payment-ledger-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Chiru9030/resilient-payment-ledger-gateway/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-2.0.0-green.svg)](package.json)
 [![Node](https://img.shields.io/badge/node->=22.0.0-blue.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/typescript-5.7.2-blue.svg)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A production-grade, microservices-ready payment gateway and double-entry ledger system built with **TypeScript**, **Node.js 22**, and **PostgreSQL / SQLite WAL**. Engineered around financial correctness, zero float drift, strict request idempotency, concurrency controls against race conditions, and an at-least-once transactional outbox webhook delivery pipeline.
+A production-grade, enterprise payment gateway and double-entry ledger platform built with **TypeScript**, **Node.js 22**, and **PostgreSQL / SQLite WAL**. Engineered around financial correctness, zero float drift, strict request idempotency, concurrency controls against race conditions, two-phase **Authorize & Capture**, **Refunds & Reversals**, **Multi-Currency FX conversions**, and an at-least-once transactional outbox webhook delivery pipeline.
+
+---
+
+## What's New in v2.0
+- **Authorize & Capture (`PaymentHold`)**: Two-phase authorization hold flow placing customer funds in escrow (`escrow_<currency>`) with configurable timeout, supporting full capture, partial capture (releasing remainder back to customer), and voiding.
+- **Refunds & Reversals Engine**: Partial and full refund execution generating compensatory double-entry ledger transactions (`CREDIT` customer, `DEBIT` merchant) linked to original transactions with strict over-refund prevention.
+- **Multi-Currency FX Transfers**: Cross-border transfers across differing currencies (e.g. USD $\rightarrow$ EUR) using contra-asset FX treasury accounts (`sys_fx_<curr>`), maintaining zero-sum double-entry ledger balancing.
+- **Stale Idempotency Lock Auto-Recovery**: Automatically claims expired `IN_PROGRESS` locks ($>30\text{s}$) after sudden node crashes and enforces 24-hour response TTLs.
 
 ---
 
@@ -14,13 +23,13 @@ A production-grade, microservices-ready payment gateway and double-entry ledger 
 - [Core Engineering Guarantees](#core-engineering-guarantees)
   - [1. Double-Entry Bookkeeping & Financial Correctness](#1-double-entry-bookkeeping--financial-correctness)
   - [2. Concurrency Controls & Race Condition Defense](#2-concurrency-controls--race-condition-defense)
-  - [3. Enterprise-Grade Idempotency Engine](#3-enterprise-grade-idempotency-engine)
-  - [4. Transactional Outbox & Reliable Webhook Delivery](#4-transactional-outbox--reliable-webhook-delivery)
+  - [3. Two-Phase Authorize & Capture (Holds)](#3-two-phase-authorize--capture-holds)
+  - [4. Refunds & Reversals Engine](#4-refunds--reversals-engine)
+  - [5. Enterprise-Grade Idempotency Engine](#5-enterprise-grade-idempotency-engine)
+  - [6. Transactional Outbox & Reliable Webhook Delivery](#6-transactional-outbox--reliable-webhook-delivery)
 - [Database Schema & Invariants](#database-schema--invariants)
 - [API Reference](#api-reference)
 - [Getting Started & Local Development](#getting-started--local-development)
-  - [Native SQLite Mode (Zero External Dependencies)](#native-sqlite-mode-zero-external-dependencies)
-  - [Full Distributed Mode with Docker Compose](#full-distributed-mode-with-docker-compose)
 - [Verification & Test Suite](#verification--test-suite)
 
 ---
@@ -192,6 +201,19 @@ All mutating endpoints (`POST`) accept an optional or recommended `Idempotency-K
 | `GET` | `/v1/accounts/:id/entries` | List paginated ledger entries with balance snapshots |
 | `POST` | `/v1/accounts/:id/deposit` | Deposit funds from system treasury into wallet |
 | `POST` | `/v1/transfers` | Execute an atomic, double-entry wallet-to-wallet transfer |
+| `POST` | `/v1/fx-transfers` | **v2**: Cross-currency transfer (e.g. USD $\rightarrow$ EUR) with dynamic FX rate and contra accounts |
+
+### Two-Phase Authorize & Capture (v2)
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/v1/authorizations` | Place an authorization hold on customer funds into escrow |
+| `POST` | `/v1/authorizations/:id/capture` | Capture full or partial amount of hold to merchant (releases remainder) |
+| `POST` | `/v1/authorizations/:id/void` | Void authorization hold and release 100% of held funds |
+
+### Refunds & Reversals (v2)
+| Method | Endpoint | Description |
+|---|---|---|
+| `POST` | `/v1/refunds` | Execute partial or full transaction refund with cumulative balance checks |
 
 ### Invoices & Subscriptions
 | Method | Endpoint | Description |

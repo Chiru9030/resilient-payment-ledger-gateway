@@ -103,6 +103,85 @@ export function createGatewayServer(deps: GatewayDependencies): Server {
         return sendJson(res, result.statusCode, result.body);
       }
 
+      // V2: Cross-Currency FX Transfers
+      if (method === 'POST' && path === '/v1/fx-transfers') {
+        const body = await readJsonBody<{
+          fromAccountId: string;
+          toAccountId: string;
+          fromAmount: number;
+          fromCurrency: Currency;
+          toCurrency: Currency;
+          exchangeRate: number;
+          description?: string;
+        }>(req);
+        const key = getIdempotencyKey(req);
+        const result = await deps.idempotency.execute(key, 'POST /v1/fx-transfers', body, async () => ({
+          statusCode: 201,
+          body: await deps.ledger.fxTransfer(body),
+        }));
+        if (result.replayed) res.setHeader('X-Idempotency-Replayed', 'true');
+        return sendJson(res, result.statusCode, result.body);
+      }
+
+      // V2: Authorize & Capture
+      if (method === 'POST' && path === '/v1/authorizations') {
+        const body = await readJsonBody<{
+          customerAccountId: string;
+          merchantAccountId: string;
+          amount: number;
+          currency: Currency;
+          timeoutSeconds?: number;
+        }>(req);
+        const key = getIdempotencyKey(req);
+        const result = await deps.idempotency.execute(key, 'POST /v1/authorizations', body, async () => ({
+          statusCode: 201,
+          body: await deps.ledger.createHold(body),
+        }));
+        if (result.replayed) res.setHeader('X-Idempotency-Replayed', 'true');
+        return sendJson(res, result.statusCode, result.body);
+      }
+
+      const holdCapMatch = path.match(/^\/v1\/authorizations\/([^/]+)\/capture$/);
+      if (method === 'POST' && holdCapMatch) {
+        const holdId = holdCapMatch[1];
+        const body = await readJsonBody<{ amount?: number }>(req);
+        const key = getIdempotencyKey(req);
+        const result = await deps.idempotency.execute(key, `POST /v1/authorizations/${holdId}/capture`, body, async () => ({
+          statusCode: 200,
+          body: await deps.ledger.captureHold(holdId, body.amount),
+        }));
+        if (result.replayed) res.setHeader('X-Idempotency-Replayed', 'true');
+        return sendJson(res, result.statusCode, result.body);
+      }
+
+      const holdVoidMatch = path.match(/^\/v1\/authorizations\/([^/]+)\/void$/);
+      if (method === 'POST' && holdVoidMatch) {
+        const holdId = holdVoidMatch[1];
+        const key = getIdempotencyKey(req);
+        const result = await deps.idempotency.execute(key, `POST /v1/authorizations/${holdId}/void`, {}, async () => ({
+          statusCode: 200,
+          body: await deps.ledger.voidHold(holdId),
+        }));
+        if (result.replayed) res.setHeader('X-Idempotency-Replayed', 'true');
+        return sendJson(res, result.statusCode, result.body);
+      }
+
+      // V2: Refunds Engine
+      if (method === 'POST' && path === '/v1/refunds') {
+        const body = await readJsonBody<{
+          transactionId: string;
+          amount?: number;
+          reason?: string;
+        }>(req);
+        const key = getIdempotencyKey(req);
+        const result = await deps.idempotency.execute(key, 'POST /v1/refunds', body, async () => ({
+          statusCode: 201,
+          body: await deps.ledger.refundTransaction(body),
+        }));
+        if (result.replayed) res.setHeader('X-Idempotency-Replayed', 'true');
+        return sendJson(res, result.statusCode, result.body);
+      }
+
       // Invoices
       if (method === 'POST' && path === '/v1/invoices') {
         const body = await readJsonBody<{

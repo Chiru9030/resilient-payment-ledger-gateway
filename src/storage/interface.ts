@@ -13,7 +13,30 @@ import type {
   WebhookDeliveryStatus,
   WebhookEndpoint,
   WebhookOutboxEvent,
+  HoldStatus,
+  PaymentHold,
+  Refund,
 } from '../shared/types.js';
+
+export interface CreateHoldInput {
+  id: string;
+  customerAccountId: string;
+  merchantAccountId: string;
+  amount: number;
+  currency: Currency;
+  expiresAt: string;
+}
+
+export interface CreateRefundInput {
+  id: string;
+  originalTransactionId: string;
+  fromAccountId: string;
+  toAccountId: string;
+  amount: number;
+  currency: Currency;
+  reason: string;
+  transactionId: string;
+}
 
 export interface CreateAccountInput {
   id: string;
@@ -139,6 +162,21 @@ export interface TxContext {
   ): Promise<void>;
   getWebhookEvent(id: string): Promise<WebhookOutboxEvent | null>;
   listWebhookEvents(status?: WebhookDeliveryStatus): Promise<WebhookOutboxEvent[]>;
+
+  // Payment Holds (Authorize & Capture)
+  createHold(input: CreateHoldInput): Promise<PaymentHold>;
+  getHold(id: string): Promise<PaymentHold | null>;
+  updateHold(
+    id: string,
+    status: HoldStatus,
+    capturedAmount?: number,
+    captureTransactionId?: string | null,
+  ): Promise<PaymentHold>;
+
+  // Refunds
+  createRefund(input: CreateRefundInput): Promise<Refund>;
+  getRefund(id: string): Promise<Refund | null>;
+  listRefundsForTransaction(transactionId: string): Promise<Refund[]>;
 }
 
 export interface StorageAdapter {

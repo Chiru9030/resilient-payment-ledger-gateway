@@ -1,7 +1,7 @@
 {
   "name": "resilient-payment-ledger-gateway",
-  "version": "1.0.0",
-  "description": "Microservices-based payment gateway and double-entry ledger simulator with idempotency, ACID/OCC transactions, and exponential-backoff webhook delivery.",
+  "version": "2.0.0",
+  "description": "Enterprise payment gateway and double-entry ledger simulator v2 with Authorize & Capture, multi-currency FX conversions, refunds engine, strict idempotency, and transactional outbox.",
   "type": "module",
   "scripts": {
     "build": "tsc",
