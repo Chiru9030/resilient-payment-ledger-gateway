@@ -155,7 +155,7 @@ export class PostgresStorage implements StorageAdapter {
 }
 
 class PostgresTxContext implements TxContext {
-  constructor(private readonly client: PoolClient) {}
+  constructor(private readonly client: PoolClient) { }
 
   private mapAccount(row: Record<string, unknown>): Account {
     return {
@@ -595,9 +595,9 @@ class PostgresTxContext implements TxContext {
   async listWebhookEvents(status?: WebhookDeliveryStatus): Promise<WebhookOutboxEvent[]> {
     const res = status
       ? await this.client.query(
-          'SELECT * FROM webhook_outbox WHERE status = $1 ORDER BY created_at DESC',
-          [status],
-        )
+        'SELECT * FROM webhook_outbox WHERE status = $1 ORDER BY created_at DESC',
+        [status],
+      )
       : await this.client.query('SELECT * FROM webhook_outbox ORDER BY created_at DESC');
     return res.rows.map((r) => this.mapOutboxEvent(r));
   }
