@@ -95,6 +95,7 @@ export interface TxContext {
   getAccount(id: string): Promise<Account | null>;
   getAccountsForUpdate(ids: string[]): Promise<Account[]>;
   createAccount(input: CreateAccountInput): Promise<Account>;
+  ensureSystemAccount(input: { id: string; type: Account['type']; currency: Currency }): Promise<Account>;
   /**
    * Updates account balance using Optimistic Concurrency Control (`version = expectedVersion`).
    * Returns false if the version did not match (concurrent modification).
@@ -103,6 +104,7 @@ export interface TxContext {
 
   insertTransaction(input: CreateTransactionInput): Promise<LedgerTransaction>;
   getTransaction(id: string): Promise<LedgerTransaction | null>;
+  getTransactionForUpdate(id: string): Promise<LedgerTransaction | null>;
   listAccountEntries(accountId: string, limit?: number): Promise<LedgerEntry[]>;
 
   // Idempotency
@@ -127,6 +129,7 @@ export interface TxContext {
   // Invoices
   createInvoice(input: CreateInvoiceInput): Promise<Invoice>;
   getInvoice(id: string): Promise<Invoice | null>;
+  getInvoiceForUpdate(id: string): Promise<Invoice | null>;
   updateInvoiceStatus(
     id: string,
     status: InvoiceStatus,
@@ -138,6 +141,7 @@ export interface TxContext {
   createSubscription(input: CreateSubscriptionInput): Promise<Subscription>;
   getSubscription(id: string): Promise<Subscription | null>;
   listDueSubscriptions(asOfIso: string): Promise<Subscription[]>;
+  claimSubscriptionForBilling(id: string, asOfIso: string): Promise<Subscription | null>;
   updateSubscriptionBilling(
     id: string,
     status: SubscriptionStatus,
@@ -151,7 +155,7 @@ export interface TxContext {
   getWebhookEndpoint(id: string): Promise<WebhookEndpoint | null>;
   listActiveWebhookEndpointsForEvent(eventType: string): Promise<WebhookEndpoint[]>;
   enqueueWebhookEvent(input: EnqueueWebhookInput): Promise<WebhookOutboxEvent>;
-  claimDueWebhookEvents(asOfIso: string, limit: number): Promise<WebhookOutboxEvent[]>;
+  claimDueWebhookEvents(asOfIso: string, limit: number, leaseMs?: number): Promise<WebhookOutboxEvent[]>;
   updateWebhookEventAttempt(
     id: string,
     status: WebhookDeliveryStatus,
@@ -166,6 +170,7 @@ export interface TxContext {
   // Payment Holds (Authorize & Capture)
   createHold(input: CreateHoldInput): Promise<PaymentHold>;
   getHold(id: string): Promise<PaymentHold | null>;
+  getHoldForUpdate(id: string): Promise<PaymentHold | null>;
   updateHold(
     id: string,
     status: HoldStatus,
@@ -181,6 +186,8 @@ export interface TxContext {
 
 export interface StorageAdapter {
   migrate(): Promise<void>;
+  ping(): Promise<void>;
+  inTransaction(): boolean;
   withTransaction<T>(fn: (tx: TxContext) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }

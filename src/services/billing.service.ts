@@ -5,9 +5,20 @@ import {
   NotFoundError,
   ValidationError,
 } from '../shared/errors.js';
+import { runWithOccRetry } from '../shared/retry.js';
 import type { BillingInterval, Currency, Invoice, Subscription } from '../shared/types.js';
 import type { StorageAdapter } from '../storage/interface.js';
-import { LedgerService } from './ledger.service.js';
+import { assertClientAccount, LedgerService, requireCurrency, requireNonEmptyString } from './ledger.service.js';
+
+const VALID_INTERVALS: ReadonlySet<BillingInterval> = new Set(['DAILY', 'WEEKLY', 'MONTHLY']);
+
+function parseOptionalIso(val: unknown, field: string): string | undefined {
+  if (val === undefined) return undefined;
+  if (typeof val !== 'string' || val.trim() === '' || Number.isNaN(Date.parse(val))) {
+    throw new ValidationError(`${field} must be a valid ISO-8601 date string`);
+  }
+  return new Date(val).toISOString();
+}
 
 export class BillingService {
   constructor(
@@ -23,28 +34,37 @@ export class BillingService {
     description: string;
     dueAt?: string;
   }): Promise<Invoice> {
-    if (!Number.isSafeInteger(input.amount) || input.amount <= 0) {
-      throw new ValidationError('Invoice amount must be a positive integer in minor units');
+    const customerAccountId = requireNonEmptyString(input.customerAccountId, 'customerAccountId', 128);
+    const merchantAccountId = requireNonEmptyString(input.merchantAccountId, 'merchantAccountId', 128);
+    const currency = requireCurrency(input.currency);
+    const description = requireNonEmptyString(input.description, 'description', 512);
+    if (typeof input.amount !== 'number' || !Number.isSafeInteger(input.amount) || input.amount <= 0) {
+      throw new ValidationError('Invoice amount must be a positive safe integer in minor units');
     }
-    if (input.customerAccountId === input.merchantAccountId) {
+    if (customerAccountId === merchantAccountId) {
       throw new ValidationError('Customer and merchant accounts must differ');
     }
 
-    const dueAt = input.dueAt ?? new Date(Date.now() + 7 * 86_400_000).toISOString();
+    const dueAt = parseOptionalIso(input.dueAt, 'dueAt') ?? new Date(Date.now() + 7 * 86_400_000).toISOString();
 
     return this.storage.withTransaction(async (tx) => {
-      const customer = await tx.getAccount(input.customerAccountId);
-      if (!customer) throw new NotFoundError('Account', input.customerAccountId);
-      const merchant = await tx.getAccount(input.merchantAccountId);
-      if (!merchant) throw new NotFoundError('Account', input.merchantAccountId);
+      const customer = await tx.getAccount(customerAccountId);
+      if (!customer) throw new NotFoundError('Account', customerAccountId);
+      const merchant = await tx.getAccount(merchantAccountId);
+      if (!merchant) throw new NotFoundError('Account', merchantAccountId);
+      assertClientAccount(customer, 'invoice customer');
+      assertClientAccount(merchant, 'invoice merchant');
+      if (customer.currency !== currency || merchant.currency !== currency) {
+        throw new ValidationError('Invoice currency must match customer and merchant account currencies');
+      }
 
       const invoice = await tx.createInvoice({
         id: `inv_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
-        customerAccountId: input.customerAccountId,
-        merchantAccountId: input.merchantAccountId,
+        customerAccountId,
+        merchantAccountId,
         amount: input.amount,
-        currency: input.currency,
-        description: input.description,
+        currency,
+        description,
         dueAt,
       });
 
@@ -61,17 +81,19 @@ export class BillingService {
   }
 
   async getInvoice(id: string): Promise<Invoice> {
-    const inv = await this.storage.withTransaction((tx) => tx.getInvoice(id));
-    if (!inv) throw new NotFoundError('Invoice', id);
+    const cleanId = requireNonEmptyString(id, 'invoiceId', 128);
+    const inv = await this.storage.withTransaction((tx) => tx.getInvoice(cleanId));
+    if (!inv) throw new NotFoundError('Invoice', cleanId);
     return inv;
   }
 
   async payInvoice(invoiceId: string): Promise<Invoice> {
-    return this.storage.withTransaction(async (tx) => {
-      const inv = await tx.getInvoice(invoiceId);
-      if (!inv) throw new NotFoundError('Invoice', invoiceId);
+    const cleanId = requireNonEmptyString(invoiceId, 'invoiceId', 128);
+    return runWithOccRetry(this.storage, async (tx) => {
+      const inv = await tx.getInvoiceForUpdate(cleanId);
+      if (!inv) throw new NotFoundError('Invoice', cleanId);
       if (inv.status !== 'OPEN') {
-        throw new InvalidStateError(`Invoice '${invoiceId}' cannot be paid in status '${inv.status}'`, {
+        throw new InvalidStateError(`Invoice '${cleanId}' cannot be paid in status '${inv.status}'`, {
           status: inv.status,
         });
       }
@@ -100,11 +122,12 @@ export class BillingService {
   }
 
   async voidInvoice(invoiceId: string): Promise<Invoice> {
+    const cleanId = requireNonEmptyString(invoiceId, 'invoiceId', 128);
     return this.storage.withTransaction(async (tx) => {
-      const inv = await tx.getInvoice(invoiceId);
-      if (!inv) throw new NotFoundError('Invoice', invoiceId);
+      const inv = await tx.getInvoiceForUpdate(cleanId);
+      if (!inv) throw new NotFoundError('Invoice', cleanId);
       if (inv.status !== 'OPEN' && inv.status !== 'DRAFT') {
-        throw new InvalidStateError(`Invoice '${invoiceId}' cannot be voided in status '${inv.status}'`);
+        throw new InvalidStateError(`Invoice '${cleanId}' cannot be voided in status '${inv.status}'`);
       }
       return tx.updateInvoiceStatus(inv.id, 'VOID');
     });
@@ -119,25 +142,42 @@ export class BillingService {
     interval: BillingInterval;
     firstBillAt?: string;
   }): Promise<Subscription> {
-    if (!Number.isSafeInteger(input.amount) || input.amount <= 0) {
-      throw new ValidationError('Subscription amount must be a positive integer in minor units');
+    const customerAccountId = requireNonEmptyString(input.customerAccountId, 'customerAccountId', 128);
+    const merchantAccountId = requireNonEmptyString(input.merchantAccountId, 'merchantAccountId', 128);
+    const planName = requireNonEmptyString(input.planName, 'planName', 128);
+    const currency = requireCurrency(input.currency);
+    if (customerAccountId === merchantAccountId) {
+      throw new ValidationError('Customer and merchant accounts must differ');
+    }
+    if (typeof input.amount !== 'number' || !Number.isSafeInteger(input.amount) || input.amount <= 0) {
+      throw new ValidationError('Subscription amount must be a positive safe integer in minor units');
+    }
+    if (typeof input.interval !== 'string' || !VALID_INTERVALS.has(input.interval)) {
+      throw new ValidationError('interval must be DAILY, WEEKLY, or MONTHLY', { interval: input.interval });
     }
 
-    const firstBillAt = input.firstBillAt ?? this.advancePeriod(new Date().toISOString(), input.interval);
+    const firstBillAt =
+      parseOptionalIso(input.firstBillAt, 'firstBillAt') ??
+      this.advancePeriod(new Date().toISOString(), input.interval);
 
     return this.storage.withTransaction(async (tx) => {
-      const customer = await tx.getAccount(input.customerAccountId);
-      if (!customer) throw new NotFoundError('Account', input.customerAccountId);
-      const merchant = await tx.getAccount(input.merchantAccountId);
-      if (!merchant) throw new NotFoundError('Account', input.merchantAccountId);
+      const customer = await tx.getAccount(customerAccountId);
+      if (!customer) throw new NotFoundError('Account', customerAccountId);
+      const merchant = await tx.getAccount(merchantAccountId);
+      if (!merchant) throw new NotFoundError('Account', merchantAccountId);
+      assertClientAccount(customer, 'subscription customer');
+      assertClientAccount(merchant, 'subscription merchant');
+      if (customer.currency !== currency || merchant.currency !== currency) {
+        throw new ValidationError('Subscription currency must match customer and merchant account currencies');
+      }
 
       const sub = await tx.createSubscription({
         id: `sub_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
-        customerAccountId: input.customerAccountId,
-        merchantAccountId: input.merchantAccountId,
-        planName: input.planName,
+        customerAccountId,
+        merchantAccountId,
+        planName,
         amount: input.amount,
-        currency: input.currency,
+        currency,
         interval: input.interval,
         currentPeriodEnd: firstBillAt,
       });
@@ -154,42 +194,47 @@ export class BillingService {
   }
 
   async getSubscription(id: string): Promise<Subscription> {
-    const sub = await this.storage.withTransaction((tx) => tx.getSubscription(id));
-    if (!sub) throw new NotFoundError('Subscription', id);
+    const cleanId = requireNonEmptyString(id, 'subscriptionId', 128);
+    const sub = await this.storage.withTransaction((tx) => tx.getSubscription(cleanId));
+    if (!sub) throw new NotFoundError('Subscription', cleanId);
     return sub;
   }
 
   async cancelSubscription(id: string): Promise<Subscription> {
+    const cleanId = requireNonEmptyString(id, 'subscriptionId', 128);
     return this.storage.withTransaction(async (tx) => {
-      const sub = await tx.getSubscription(id);
-      if (!sub) throw new NotFoundError('Subscription', id);
+      const sub = await tx.getSubscription(cleanId);
+      if (!sub) throw new NotFoundError('Subscription', cleanId);
       if (sub.status === 'CANCELED') return sub;
-      const updated = await tx.cancelSubscription(id);
-      await this.ledger.enqueueOutboxInTx(tx, 'subscription.canceled', { subscriptionId: id });
+      const updated = await tx.cancelSubscription(cleanId);
+      await this.ledger.enqueueOutboxInTx(tx, 'subscription.canceled', { subscriptionId: cleanId });
       return updated;
     });
   }
 
   /**
    * Processes all ACTIVE subscriptions due as of `asOfIso`.
-   * Each subscription is billed in its own ACID transaction; insufficient funds
-   * transitions the subscription to PAST_DUE instead of failing the batch.
+   * Each subscription is atomically claimed with `FOR UPDATE SKIP LOCKED` inside
+   * its own billing transaction so concurrent workers cannot double-bill a cycle.
    */
   async runBillingCycle(asOfIso = new Date().toISOString()): Promise<{
     processed: number;
     succeeded: string[];
     pastDue: string[];
+    failed: Array<{ id: string; error: string }>;
   }> {
-    const dueSubs = await this.storage.withTransaction((tx) => tx.listDueSubscriptions(asOfIso));
+    const effectiveAsOf = parseOptionalIso(asOfIso, 'asOfIso') ?? new Date().toISOString();
+    const dueSubs = await this.storage.withTransaction((tx) => tx.listDueSubscriptions(effectiveAsOf));
     const succeeded: string[] = [];
     const pastDue: string[] = [];
+    const failed: Array<{ id: string; error: string }> = [];
 
     for (const sub of dueSubs) {
       try {
-        await this.storage.withTransaction(async (tx) => {
-          const fresh = await tx.getSubscription(sub.id);
-          if (!fresh || fresh.status !== 'ACTIVE' || fresh.currentPeriodEnd > asOfIso) {
-            return;
+        const billed = await runWithOccRetry(this.storage, async (tx) => {
+          const fresh = await tx.claimSubscriptionForBilling(sub.id, effectiveAsOf);
+          if (!fresh) {
+            return false;
           }
 
           await this.ledger.postTransferInTx(tx, {
@@ -215,38 +260,46 @@ export class BillingService {
             cycle: fresh.cyclesBilled + 1,
             nextPeriodEnd,
           });
+          return true;
         });
-        succeeded.push(sub.id);
+
+        if (billed) {
+          succeeded.push(sub.id);
+        }
       } catch (err) {
         if (err instanceof InsufficientFundsError) {
           await this.storage.withTransaction(async (tx) => {
+            const latest = await tx.claimSubscriptionForBilling(sub.id, effectiveAsOf);
+            if (!latest) return;
             await tx.updateSubscriptionBilling(
-              sub.id,
+              latest.id,
               'PAST_DUE',
-              sub.currentPeriodEnd,
-              sub.cyclesBilled,
+              latest.currentPeriodEnd,
+              latest.cyclesBilled,
             );
             await this.ledger.enqueueOutboxInTx(tx, 'subscription.payment_failed', {
-              subscriptionId: sub.id,
+              subscriptionId: latest.id,
               reason: 'insufficient_funds',
             });
           });
           pastDue.push(sub.id);
         } else {
-          throw err;
+          const msg = err instanceof Error ? err.message : String(err);
+          console.error(`[billing] subscription ${sub.id} renewal error:`, msg);
+          failed.push({ id: sub.id, error: msg });
         }
       }
     }
 
-    return { processed: dueSubs.length, succeeded, pastDue };
+    return { processed: succeeded.length + pastDue.length + failed.length, succeeded, pastDue, failed };
   }
 
   private advancePeriod(isoDate: string, interval: BillingInterval): string {
     const d = new Date(isoDate);
     if (interval === 'DAILY') d.setUTCDate(d.getUTCDate() + 1);
     else if (interval === 'WEEKLY') d.setUTCDate(d.getUTCDate() + 7);
-    else d.setUTCMonth(d.getUTCMonth() + 1);
+    else if (interval === 'MONTHLY') d.setUTCMonth(d.getUTCMonth() + 1);
+    else throw new ValidationError('interval must be DAILY, WEEKLY, or MONTHLY');
     return d.toISOString();
   }
 }
-

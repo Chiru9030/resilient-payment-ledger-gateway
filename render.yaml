@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: resilient-payment-ledger-gateway
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    # Free tier uses ephemeral SQLite storage at /app/data/ledger.db; upgrade plan + persistent disk or set DATABASE_URL (e.g. Neon Postgres) for durable multi-deploy persistence.
+    envVars:
+      - key: PORT
+        value: "3000"
+      - key: SERVICE_ROLE
+        value: all
+      - key: SQLITE_PATH
+        value: /app/data/ledger.db
+      - key: API_KEY
+        generateValue: true

@@ -1,4 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool, type PoolClient } from 'pg';
+import { InvalidStateError } from '../shared/errors.js';
 import type {
   Account,
   IdempotencyRecord,
@@ -30,13 +32,24 @@ import type {
 
 export class PostgresStorage implements StorageAdapter {
   private readonly pool: Pool;
+  private readonly txStore = new AsyncLocalStorage<TxContext>();
 
-  constructor(connectionString: string) {
-    this.pool = new Pool({ connectionString });
+  constructor(connectionString: string, sslEnv = process.env.POSTGRES_SSL) {
+    const sslMode = sslEnv?.trim().toLowerCase();
+    const ssl =
+      sslMode === 'true' || sslMode === '1' || sslMode === 'require'
+        ? { rejectUnauthorized: true }
+        : sslMode === 'no-verify'
+          ? { rejectUnauthorized: false }
+          : undefined;
+    this.pool = new Pool({ connectionString, ssl });
   }
 
   async migrate(): Promise<void> {
-    await this.pool.query(`
+    const client = await this.pool.connect();
+    try {
+      await client.query('SELECT pg_advisory_lock(7492013)');
+      await client.query(`
       CREATE TABLE IF NOT EXISTS accounts (
         id TEXT PRIMARY KEY,
         owner_id TEXT NOT NULL,
@@ -162,22 +175,43 @@ export class PostgresStorage implements StorageAdapter {
         created_at TIMESTAMPTZ NOT NULL
       );
     `);
+    } finally {
+      await client.query('SELECT pg_advisory_unlock(7492013)').catch((err: unknown) => {
+        console.debug('[postgres] unlock skipped:', err instanceof Error ? err.message : String(err));
+      });
+      client.release();
+    }
+  }
+
+  inTransaction(): boolean {
+    return this.txStore.getStore() !== undefined;
   }
 
   async withTransaction<T>(fn: (tx: TxContext) => Promise<T>): Promise<T> {
+    const active = this.txStore.getStore();
+    if (active) {
+      return fn(active);
+    }
+
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
       const ctx = new PostgresTxContext(client);
-      const result = await fn(ctx);
+      const result = await this.txStore.run(ctx, () => fn(ctx));
       await client.query('COMMIT');
       return result;
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      await client.query('ROLLBACK').catch((rbErr: unknown) => {
+        console.debug('[postgres] rollback skipped:', rbErr instanceof Error ? rbErr.message : String(rbErr));
+      });
       throw err;
     } finally {
       client.release();
     }
+  }
+
+  async ping(): Promise<void> {
+    await this.pool.query('SELECT 1');
   }
 
   async close(): Promise<void> {
@@ -220,11 +254,18 @@ class PostgresTxContext implements TxContext {
   async createAccount(input: CreateAccountInput): Promise<Account> {
     const now = new Date().toISOString();
     const balance = input.initialBalance ?? 0;
-    await this.client.query(
-      `INSERT INTO accounts (id, owner_id, type, currency, balance, version, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, 1, $6, $6)`,
-      [input.id, input.ownerId, input.type, input.currency, balance, now],
-    );
+    try {
+      await this.client.query(
+        `INSERT INTO accounts (id, owner_id, type, currency, balance, version, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 1, $6, $6)`,
+        [input.id, input.ownerId, input.type, input.currency, balance, now],
+      );
+    } catch (err) {
+      if (typeof err === 'object' && err !== null && 'code' in err && (err as { code?: unknown }).code === '23505') {
+        throw new InvalidStateError(`Account '${input.id}' already exists`, { accountId: input.id });
+      }
+      throw err;
+    }
     return {
       id: input.id,
       ownerId: input.ownerId,
@@ -235,6 +276,18 @@ class PostgresTxContext implements TxContext {
       createdAt: now,
       updatedAt: now,
     };
+  }
+
+  async ensureSystemAccount(input: { id: string; type: Account['type']; currency: Account['currency'] }): Promise<Account> {
+    const now = new Date().toISOString();
+    await this.client.query(
+      `INSERT INTO accounts (id, owner_id, type, currency, balance, version, created_at, updated_at)
+       VALUES ($1, 'system', $2, $3, 0, 1, $4, $4)
+       ON CONFLICT (id) DO NOTHING`,
+      [input.id, input.type, input.currency, now],
+    );
+    const res = await this.client.query('SELECT * FROM accounts WHERE id = $1', [input.id]);
+    return this.mapAccount(res.rows[0]!);
   }
 
   async updateAccountBalanceOCC(
@@ -279,7 +332,16 @@ class PostgresTxContext implements TxContext {
   }
 
   async getTransaction(id: string): Promise<LedgerTransaction | null> {
-    const txRes = await this.client.query('SELECT * FROM transactions WHERE id = $1', [id]);
+    return this.fetchTransaction(id, false);
+  }
+
+  async getTransactionForUpdate(id: string): Promise<LedgerTransaction | null> {
+    return this.fetchTransaction(id, true);
+  }
+
+  private async fetchTransaction(id: string, lockRow: boolean): Promise<LedgerTransaction | null> {
+    const sql = lockRow ? 'SELECT * FROM transactions WHERE id = $1 FOR UPDATE' : 'SELECT * FROM transactions WHERE id = $1';
+    const txRes = await this.client.query(sql, [id]);
     if (!txRes.rows[0]) return null;
     const row = txRes.rows[0];
     const entryRes = await this.client.query(
@@ -330,39 +392,44 @@ class PostgresTxContext implements TxContext {
     lockTimeoutMs = 30_000,
     ttlMs = 86_400_000,
   ): Promise<{ claimed: true } | { claimed: false; existing: IdempotencyRecord }> {
-    const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
-    const res = await this.client.query(
-      `INSERT INTO idempotency_records
-       (key, endpoint, request_hash, status, response_status, response_body, created_at, updated_at)
-       VALUES ($1, $2, $3, 'IN_PROGRESS', NULL, NULL, $4, $4)
-       ON CONFLICT (key, endpoint) DO NOTHING`,
-      [key, endpoint, requestHash, now],
-    );
-    if ((res.rowCount ?? 0) === 1) return { claimed: true };
-    const existingRes = await this.client.query(
-      'SELECT * FROM idempotency_records WHERE key = $1 AND endpoint = $2 FOR UPDATE',
-      [key, endpoint],
-    );
-    const ex = existingRes.rows[0];
-    const updatedMs = new Date(String(ex.updated_at)).getTime();
-    const status = String(ex.status);
-    const isStaleLock = status === 'IN_PROGRESS' && nowMs - updatedMs > lockTimeoutMs;
-    const isExpired = status === 'COMPLETED' && nowMs - updatedMs > ttlMs;
-
-    if (isStaleLock || isExpired) {
-      await this.client.query(
-        `UPDATE idempotency_records
-         SET request_hash = $1, status = 'IN_PROGRESS', response_status = NULL, response_body = NULL, updated_at = $2
-         WHERE key = $3 AND endpoint = $4`,
-        [requestHash, now, key, endpoint],
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const nowMs = Date.now();
+      const now = new Date(nowMs).toISOString();
+      const res = await this.client.query(
+        `INSERT INTO idempotency_records
+         (key, endpoint, request_hash, status, response_status, response_body, created_at, updated_at)
+         VALUES ($1, $2, $3, 'IN_PROGRESS', NULL, NULL, $4, $4)
+         ON CONFLICT (key, endpoint) DO NOTHING`,
+        [key, endpoint, requestHash, now],
       );
-      return { claimed: true };
-    }
+      if ((res.rowCount ?? 0) === 1) return { claimed: true };
+      const existingRes = await this.client.query(
+        'SELECT * FROM idempotency_records WHERE key = $1 AND endpoint = $2 FOR UPDATE',
+        [key, endpoint],
+      );
+      const ex = existingRes.rows[0];
+      if (!ex) {
+        // Concurrent request cleaned up FAILED/deleted row before FOR UPDATE executed; retry INSERT
+        continue;
+      }
+      const updatedMs = new Date(String(ex.updated_at)).getTime();
+      const status = String(ex.status);
+      const isStaleLock = status === 'IN_PROGRESS' && nowMs - updatedMs > lockTimeoutMs;
+      const isExpired = status === 'COMPLETED' && nowMs - updatedMs > ttlMs;
 
-    return {
-      claimed: false,
-      existing: {
+      if (isStaleLock || isExpired) {
+        await this.client.query(
+          `UPDATE idempotency_records
+           SET request_hash = $1, status = 'IN_PROGRESS', response_status = NULL, response_body = NULL, updated_at = $2
+           WHERE key = $3 AND endpoint = $4`,
+          [requestHash, now, key, endpoint],
+        );
+        return { claimed: true };
+      }
+
+      return {
+        claimed: false,
+        existing: {
         key: String(ex.key),
         endpoint: String(ex.endpoint),
         requestHash: String(ex.request_hash),
@@ -371,8 +438,10 @@ class PostgresTxContext implements TxContext {
         responseBody: ex.response_body !== null ? String(ex.response_body) : null,
         createdAt: new Date(String(ex.created_at)).toISOString(),
         updatedAt: new Date(String(ex.updated_at)).toISOString(),
-      },
-    };
+        },
+      };
+    }
+    throw new Error(`Failed to claim idempotency record for key '${key}'`);
   }
 
   async completeIdempotencyKey(
@@ -432,6 +501,11 @@ class PostgresTxContext implements TxContext {
 
   async getInvoice(id: string): Promise<Invoice | null> {
     const res = await this.client.query('SELECT * FROM invoices WHERE id = $1', [id]);
+    return res.rows[0] ? this.mapInvoice(res.rows[0]) : null;
+  }
+
+  async getInvoiceForUpdate(id: string): Promise<Invoice | null> {
+    const res = await this.client.query('SELECT * FROM invoices WHERE id = $1 FOR UPDATE', [id]);
     return res.rows[0] ? this.mapInvoice(res.rows[0]) : null;
   }
 
@@ -495,6 +569,14 @@ class PostgresTxContext implements TxContext {
       [asOfIso],
     );
     return res.rows.map((r) => this.mapSubscription(r));
+  }
+
+  async claimSubscriptionForBilling(id: string, asOfIso: string): Promise<Subscription | null> {
+    const res = await this.client.query(
+      `SELECT * FROM subscriptions WHERE id = $1 AND status = 'ACTIVE' AND current_period_end <= $2 FOR UPDATE SKIP LOCKED`,
+      [id, asOfIso],
+    );
+    return res.rows[0] ? this.mapSubscription(res.rows[0]) : null;
   }
 
   async updateSubscriptionBilling(
@@ -595,11 +677,27 @@ class PostgresTxContext implements TxContext {
     return (await this.getWebhookEvent(input.id))!;
   }
 
-  async claimDueWebhookEvents(asOfIso: string, limit: number): Promise<WebhookOutboxEvent[]> {
+  async claimDueWebhookEvents(
+    asOfIso: string,
+    limit: number,
+    leaseMs = 60_000,
+  ): Promise<WebhookOutboxEvent[]> {
+    const baseMs = Number.isFinite(Date.parse(asOfIso)) ? Date.parse(asOfIso) : Date.now();
+    const leaseUntilIso = new Date(baseMs + leaseMs).toISOString();
+    const nowIso = new Date().toISOString();
     const res = await this.client.query(
-      `SELECT * FROM webhook_outbox WHERE status = 'PENDING' AND next_attempt_at <= $1
-       ORDER BY next_attempt_at ASC LIMIT $2 FOR UPDATE SKIP LOCKED`,
-      [asOfIso, limit],
+      `WITH claimed AS (
+         SELECT id FROM webhook_outbox
+         WHERE status = 'PENDING' AND next_attempt_at <= $1
+         ORDER BY next_attempt_at ASC LIMIT $2
+         FOR UPDATE SKIP LOCKED
+       )
+       UPDATE webhook_outbox w
+       SET next_attempt_at = $3, updated_at = $4
+       FROM claimed
+       WHERE w.id = claimed.id
+       RETURNING w.*`,
+      [asOfIso, limit, leaseUntilIso, nowIso],
     );
     return res.rows.map((r) => this.mapOutboxEvent(r));
   }
@@ -669,6 +767,11 @@ class PostgresTxContext implements TxContext {
 
   async getHold(id: string): Promise<PaymentHold | null> {
     const res = await this.client.query('SELECT * FROM payment_holds WHERE id = $1', [id]);
+    return res.rows[0] ? this.mapHold(res.rows[0]) : null;
+  }
+
+  async getHoldForUpdate(id: string): Promise<PaymentHold | null> {
+    const res = await this.client.query('SELECT * FROM payment_holds WHERE id = $1 FOR UPDATE', [id]);
     return res.rows[0] ? this.mapHold(res.rows[0]) : null;
   }
 

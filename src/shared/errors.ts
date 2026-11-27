@@ -84,6 +84,12 @@ export class InvalidStateError extends GatewayError {
   }
 }
 
+export class HoldExpiredError extends InvalidStateError {
+  constructor(public readonly holdId: string) {
+    super(`Hold '${holdId}' has expired and cannot be captured`, { holdId, status: 'EXPIRED' });
+  }
+}
+
 export class PayloadTooLargeError extends GatewayError {
   constructor(maxBytes: number) {
     super(413, 'payload_too_large', `Request body exceeds maximum size of ${maxBytes} bytes`, {

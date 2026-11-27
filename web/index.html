@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LedgerCore — Double-Entry Payment &amp; Settlement Console</title>
+  <script src="https://code.jquery.com/jquery-3.7.1.min.js" integrity="sha256-/JqT3SQfawRcv/BIHPThkBvs0OEvtFFmqPF/lYI/Cxo=" crossorigin="anonymous"></script>
+  <style>
+    :root { --bg: #020617; --card: #0f172a; --border: #1e293b; --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8; --emerald: #10b981; --amber: #f59e0b; --rose: #fb7185; }
+    * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    header { position: sticky; top: 0; background: rgba(15, 23, 42, 0.94); border-bottom: 1px solid var(--border); padding: 16px 24px; backdrop-filter: blur(8px); }
+    .wrap { max-width: 1200px; margin: 0 auto; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 20px 0; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; margin-bottom: 20px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+    .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-val { font-size: 26px; font-weight: 700; margin-top: 6px; color: var(--accent); }
+    input, select, button { border-radius: 8px; border: 1px solid var(--border); background: #020617; color: var(--text); padding: 8px 12px; font-size: 13px; }
+    button { background: #0284c7; border-color: #0284c7; font-weight: 600; cursor: pointer; }
+    button.btn-green { background: #059669; border-color: #059669; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); }
+    .muted { color: var(--muted); font-size: 12px; }
+    pre { background: #020617; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-size: 12px; overflow: auto; max-height: 180px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap row">
+      <div>
+        <h1 style="margin:0;font-size:18px;color:var(--accent);">LedgerCore — Double-Entry Payment Gateway Console</h1>
+        <div class="muted">Integer Minor-Unit Ledger • Sorted Row Locking + OCC • Idempotency Engine • Transactional Webhook Outbox</div>
+      </div>
+      <div class="row">
+        <input id="apiKeyInput" type="password" placeholder="Optional API_KEY (X-API-Key)" />
+        <button id="refreshBtn" type="button">Check Readiness</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap" style="padding:0 24px 36px;">
+    <div class="grid-3">
+      <div class="card"><div class="kpi-label">Storage Readiness</div><div id="kpiReady" class="kpi-val" style="color:var(--emerald);">Checking...</div></div>
+      <div class="card"><div class="kpi-label">Customer Balance (cents)</div><div id="kpiCustBal" class="kpi-val">0</div></div>
+      <div class="card"><div class="kpi-label">Merchant Balance (cents)</div><div id="kpiMerchBal" class="kpi-val" style="color:var(--amber);">0</div></div>
+    </div>
+
+    <div class="grid-2">
+      <section class="card">
+        <h2 style="margin:0 0 8px;font-size:16px;">1. Provision &amp; Inspect Pair of Wallets</h2>
+        <div class="muted">Creates two USD wallets (`USER_WALLET` funded $100.00 via `deposit`, and `MERCHANT_WALLET`).</div>
+        <button id="setupWalletsBtn" type="button" style="margin-top:12px;width:100%;" class="btn-green">Create Customer &amp; Merchant Wallets</button>
+        <div class="row" style="margin-top:12px;">
+          <input id="custId" placeholder="Customer Account ID" style="flex:1;" />
+          <input id="merchId" placeholder="Merchant Account ID" style="flex:1;" />
+        </div>
+        <pre id="walletOut" style="margin-top:10px;">Click button above or paste existing Account IDs.</pre>
+      </section>
+
+      <section class="card">
+        <h2 style="margin:0 0 8px;font-size:16px;">2. Execute Atomic Transfer / Auth Hold</h2>
+        <label for="txAmount">Amount (Minor Units / Cents)</label>
+        <input id="txAmount" type="number" value="2500" min="1" style="width:100%;" />
+        <div class="row" style="margin-top:12px;">
+          <button id="transferBtn" type="button" style="flex:1;">Atomic Transfer</button>
+          <button id="holdBtn" type="button" style="flex:1;">Authorize Escrow Hold</button>
+        </div>
+        <pre id="txOut" style="margin-top:10px;">Awaiting transaction...</pre>
+      </section>
+    </div>
+
+    <section class="card">
+      <div class="row" style="margin-bottom:10px;">
+        <h2 style="margin:0;font-size:16px;">3. Customer Double-Entry Ledger Audit Trail</h2>
+        <button id="loadEntriesBtn" type="button">Refresh Ledger Entries</button>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Entry ID</th><th>Direction</th><th>Amount</th><th>Currency</th><th>Balance After</th><th>Created At</th></tr>
+        </thead>
+        <tbody id="entriesBody">
+          <tr><td colspan="6" class="muted">No entries loaded yet.</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+  <script src="/dashboard/app.js"></script>
+</body>
+</html>

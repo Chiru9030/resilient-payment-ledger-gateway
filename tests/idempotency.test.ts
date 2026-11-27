@@ -107,5 +107,59 @@ describe('IdempotencyService', () => {
     );
     expect(claim2.claimed).toBe(true);
   });
+
+  it('executeAtomic rolls back ledger transfer cleanly if idempotency completion fails', async () => {
+    const alice = await ledger.createAccount({
+      ownerId: 'alice_atomic',
+      type: 'USER_WALLET',
+      currency: 'USD',
+      initialBalance: 10_000,
+    });
+    const bob = await ledger.createAccount({
+      ownerId: 'bob_atomic',
+      type: 'MERCHANT_WALLET',
+      currency: 'USD',
+    });
+
+    const failingStorage: typeof storage = Object.assign(Object.create(Object.getPrototypeOf(storage)), storage, {
+      withTransaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+        return storage.withTransaction(async (realTx) => {
+          const wrappedTx = {
+            ...realTx,
+            getAccount: realTx.getAccount.bind(realTx),
+            getAccountsForUpdate: realTx.getAccountsForUpdate.bind(realTx),
+            ensureSystemAccount: realTx.ensureSystemAccount.bind(realTx),
+            updateAccountBalanceOCC: realTx.updateAccountBalanceOCC.bind(realTx),
+            insertTransaction: realTx.insertTransaction.bind(realTx),
+            listActiveWebhookEndpointsForEvent: realTx.listActiveWebhookEndpointsForEvent.bind(realTx),
+            claimIdempotencyKey: realTx.claimIdempotencyKey.bind(realTx),
+            failIdempotencyKey: realTx.failIdempotencyKey.bind(realTx),
+            completeIdempotencyKey: async () => {
+              throw new Error('simulated commit-time idempotency persistence failure');
+            },
+          };
+          return fn(wrappedTx);
+        });
+      },
+    });
+    const atomicIdemp = new IdempotencyService(failingStorage);
+    const atomicLedger = new LedgerService(failingStorage);
+
+    await expect(
+      atomicIdemp.executeAtomic('key-atomic-fail', 'POST /v1/transfers', { amount: 2500 }, async () => ({
+        statusCode: 201,
+        body: await atomicLedger.transfer({
+          fromAccountId: alice.id,
+          toAccountId: bob.id,
+          amount: 2500,
+          currency: 'USD',
+        }),
+      })),
+    ).rejects.toThrow(/simulated commit-time/);
+
+    // Financial mutation was rolled back inside the exact same transaction
+    expect((await ledger.getAccount(alice.id)).balance).toBe(10_000);
+    expect((await ledger.getAccount(bob.id)).balance).toBe(0);
+  });
 });
 

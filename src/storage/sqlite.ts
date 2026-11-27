@@ -1,5 +1,7 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import { InvalidStateError } from '../shared/errors.js';
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
@@ -32,6 +34,7 @@ import type {
 export class SqliteStorage implements StorageAdapter {
   private readonly db: DatabaseSyncType;
   private txMutex: Promise<void> = Promise.resolve();
+  private readonly txStore = new AsyncLocalStorage<TxContext>();
 
   constructor(dbPath = ':memory:') {
     this.db = new DatabaseSync(dbPath);
@@ -169,7 +172,16 @@ export class SqliteStorage implements StorageAdapter {
     `);
   }
 
+  inTransaction(): boolean {
+    return this.txStore.getStore() !== undefined;
+  }
+
   async withTransaction<T>(fn: (tx: TxContext) => Promise<T>): Promise<T> {
+    const active = this.txStore.getStore();
+    if (active) {
+      return fn(active);
+    }
+
     let release!: () => void;
     const prev = this.txMutex;
     this.txMutex = new Promise<void>((res) => {
@@ -177,22 +189,26 @@ export class SqliteStorage implements StorageAdapter {
     });
     await prev;
 
-    this.db.exec('BEGIN IMMEDIATE;');
     try {
+      this.db.exec('BEGIN IMMEDIATE;');
       const ctx = new SqliteTxContext(this.db);
-      const result = await fn(ctx);
+      const result = await this.txStore.run(ctx, () => fn(ctx));
       this.db.exec('COMMIT;');
       return result;
     } catch (err) {
       try {
         this.db.exec('ROLLBACK;');
-      } catch {
-        // Ignore rollback errors if already rolled back
+      } catch (rollbackErr) {
+        console.debug('[sqlite] rollback skipped:', rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr));
       }
       throw err;
     } finally {
       release();
     }
+  }
+
+  async ping(): Promise<void> {
+    this.db.prepare('SELECT 1 AS ok').get();
   }
 
   async close(): Promise<void> {
@@ -236,12 +252,20 @@ class SqliteTxContext implements TxContext {
   async createAccount(input: CreateAccountInput): Promise<Account> {
     const now = new Date().toISOString();
     const balance = input.initialBalance ?? 0;
-    this.db
-      .prepare(
-        `INSERT INTO accounts (id, owner_id, type, currency, balance, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
-      )
-      .run(input.id, input.ownerId, input.type, input.currency, balance, now, now);
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO accounts (id, owner_id, type, currency, balance, version, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 1, ?, ?)`,
+        )
+        .run(input.id, input.ownerId, input.type, input.currency, balance, now, now);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('UNIQUE constraint failed') || msg.includes('PRIMARYKEY')) {
+        throw new InvalidStateError(`Account '${input.id}' already exists`, { accountId: input.id });
+      }
+      throw err;
+    }
     return {
       id: input.id,
       ownerId: input.ownerId,
@@ -252,6 +276,18 @@ class SqliteTxContext implements TxContext {
       createdAt: now,
       updatedAt: now,
     };
+  }
+
+  async ensureSystemAccount(input: { id: string; type: Account['type']; currency: Account['currency'] }): Promise<Account> {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO accounts (id, owner_id, type, currency, balance, version, created_at, updated_at)
+         VALUES (?, 'system', ?, ?, 0, 1, ?, ?)`,
+      )
+      .run(input.id, input.type, input.currency, now, now);
+    const row = this.db.prepare('SELECT * FROM accounts WHERE id = ?').get(input.id) as Record<string, unknown>;
+    return this.mapAccount(row);
   }
 
   async updateAccountBalanceOCC(
@@ -335,6 +371,10 @@ class SqliteTxContext implements TxContext {
         createdAt: String(e.created_at),
       })),
     };
+  }
+
+  async getTransactionForUpdate(id: string): Promise<LedgerTransaction | null> {
+    return this.getTransaction(id);
   }
 
   async listAccountEntries(accountId: string, limit = 50): Promise<LedgerEntry[]> {
@@ -476,6 +516,10 @@ class SqliteTxContext implements TxContext {
     return row ? this.mapInvoice(row) : null;
   }
 
+  async getInvoiceForUpdate(id: string): Promise<Invoice | null> {
+    return this.getInvoice(id);
+  }
+
   async updateInvoiceStatus(
     id: string,
     status: InvoiceStatus,
@@ -541,6 +585,15 @@ class SqliteTxContext implements TxContext {
       )
       .all(asOfIso) as Record<string, unknown>[];
     return rows.map((r) => this.mapSubscription(r));
+  }
+
+  async claimSubscriptionForBilling(id: string, asOfIso: string): Promise<Subscription | null> {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM subscriptions WHERE id = ? AND status = 'ACTIVE' AND current_period_end <= ?`,
+      )
+      .get(id, asOfIso) as Record<string, unknown> | undefined;
+    return row ? this.mapSubscription(row) : null;
   }
 
   async updateSubscriptionBilling(
@@ -649,7 +702,11 @@ class SqliteTxContext implements TxContext {
     return (await this.getWebhookEvent(input.id))!;
   }
 
-  async claimDueWebhookEvents(asOfIso: string, limit: number): Promise<WebhookOutboxEvent[]> {
+  async claimDueWebhookEvents(
+    asOfIso: string,
+    limit: number,
+    leaseMs = 60_000,
+  ): Promise<WebhookOutboxEvent[]> {
     const rows = this.db
       .prepare(
         `SELECT * FROM webhook_outbox
@@ -657,7 +714,19 @@ class SqliteTxContext implements TxContext {
          ORDER BY next_attempt_at ASC LIMIT ?`,
       )
       .all(asOfIso, limit) as Record<string, unknown>[];
-    return rows.map((r) => this.mapOutboxEvent(r));
+
+    if (rows.length === 0) return [];
+    const events = rows.map((r) => this.mapOutboxEvent(r));
+    const baseMs = Number.isFinite(Date.parse(asOfIso)) ? Date.parse(asOfIso) : Date.now();
+    const leaseUntilIso = new Date(baseMs + leaseMs).toISOString();
+    const nowIso = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `UPDATE webhook_outbox SET next_attempt_at = ?, updated_at = ? WHERE id = ?`,
+    );
+    for (const ev of events) {
+      stmt.run(leaseUntilIso, nowIso, ev.id);
+    }
+    return events;
   }
 
   async updateWebhookEventAttempt(
@@ -744,6 +813,10 @@ class SqliteTxContext implements TxContext {
       | Record<string, unknown>
       | undefined;
     return row ? this.mapHold(row) : null;
+  }
+
+  async getHoldForUpdate(id: string): Promise<PaymentHold | null> {
+    return this.getHold(id);
   }
 
   async updateHold(

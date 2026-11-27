@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: payment-ledger-config
+  labels:
+    app: resilient-payment-ledger-gateway
+data:
+  PORT: "3000"
+  SERVICE_ROLE: "all"
+  SQLITE_PATH: "/app/data/ledger.db"
+  ALLOWED_ORIGINS: "http://localhost:3000"
+  IDEMPOTENCY_LOCK_TIMEOUT_MS: "30000"
+  IDEMPOTENCY_TTL_MS: "86400000"

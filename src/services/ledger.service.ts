@@ -1,44 +1,60 @@
 import { randomUUID } from 'node:crypto';
 import {
-  ConcurrencyConflictError,
-  InsufficientFundsError,
+  HoldExpiredError,
   InvalidStateError,
   NotFoundError,
   ValidationError,
 } from '../shared/errors.js';
+import { runWithOccRetry } from '../shared/retry.js';
 import type {
   Account,
   AccountType,
   Currency,
-  HoldStatus,
   LedgerEntry,
   LedgerTransaction,
   PaymentHold,
   Refund,
+  TransactionReferenceType,
 } from '../shared/types.js';
 import type { StorageAdapter, TxContext } from '../storage/interface.js';
+import {
+  assertClientAccount,
+  CLIENT_CREABLE_ACCOUNT_TYPES,
+  enqueueOutboxEventInTx,
+  expireAndReleaseHoldInTx,
+  optionalString,
+  postDoubleEntryTransferInTx,
+  requireCurrency,
+  requireNonEmptyString,
+  SUPPORTED_CURRENCIES,
+  type TransferInput,
+  validatePositiveAmount,
+} from './transfer-core.js';
 
-export interface TransferInput {
-  fromAccountId: string;
-  toAccountId: string;
-  amount: number;
-  currency: Currency;
-  description?: string;
-  referenceType?: LedgerTransaction['referenceType'];
-  referenceId?: string;
-}
+export {
+  assertClientAccount,
+  CLIENT_CREABLE_ACCOUNT_TYPES,
+  optionalString,
+  requireCurrency,
+  requireNonEmptyString,
+  SUPPORTED_CURRENCIES,
+  type TransferInput,
+};
+
+const REFUNDABLE_REFERENCE_TYPES: ReadonlySet<TransactionReferenceType> = new Set([
+  'TRANSFER',
+  'INVOICE_PAYMENT',
+  'SUBSCRIPTION_CHARGE',
+  'HOLD_CAPTURE',
+]);
 
 export class LedgerService {
   private readonly maxOccRetries = 3;
 
   constructor(private readonly storage: StorageAdapter) {}
 
-  private validateAmount(amount: number): void {
-    if (!Number.isSafeInteger(amount) || amount <= 0) {
-      throw new ValidationError('Amount must be a positive integer in minor units (cents)', {
-        amount,
-      });
-    }
+  private validateAmount(amount: unknown): asserts amount is number {
+    validatePositiveAmount(amount);
   }
 
   async createAccount(input: {
@@ -48,37 +64,52 @@ export class LedgerService {
     currency: Currency;
     initialBalance?: number;
   }): Promise<Account> {
-    if (!input.ownerId || input.ownerId.trim() === '') {
-      throw new ValidationError('ownerId is required');
+    const ownerId = requireNonEmptyString(input.ownerId, 'ownerId', 128);
+    if (typeof input.type !== 'string' || !CLIENT_CREABLE_ACCOUNT_TYPES.has(input.type)) {
+      throw new ValidationError(
+        'Account type must be USER_WALLET, MERCHANT_WALLET, or REVENUE',
+        { type: input.type },
+      );
     }
+    const currency = requireCurrency(input.currency);
     const initial = input.initialBalance ?? 0;
-    if (!Number.isSafeInteger(initial) || initial < 0) {
-      throw new ValidationError('initialBalance must be a non-negative integer in minor units');
+    if (typeof initial !== 'number' || !Number.isSafeInteger(initial) || initial < 0) {
+      throw new ValidationError('initialBalance must be a non-negative safe integer in minor units');
     }
 
-    const id = input.id ?? `acct_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const id =
+      input.id !== undefined
+        ? requireNonEmptyString(input.id, 'id', 128)
+        : `acct_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+
+    if (id.startsWith('sys_') || id.startsWith('escrow_')) {
+      throw new ValidationError("Account ids beginning with 'sys_' or 'escrow_' are reserved for internal ledgers");
+    }
+
     return this.storage.withTransaction(async (tx) => {
       return tx.createAccount({
         id,
-        ownerId: input.ownerId,
+        ownerId,
         type: input.type,
-        currency: input.currency,
+        currency,
         initialBalance: initial,
       });
     });
   }
 
   async getAccount(id: string): Promise<Account> {
-    const acct = await this.storage.withTransaction((tx) => tx.getAccount(id));
-    if (!acct) throw new NotFoundError('Account', id);
+    const accountId = requireNonEmptyString(id, 'accountId', 128);
+    const acct = await this.storage.withTransaction((tx) => tx.getAccount(accountId));
+    if (!acct) throw new NotFoundError('Account', accountId);
     return acct;
   }
 
   async listAccountEntries(accountId: string, limit = 50): Promise<LedgerEntry[]> {
+    const cleanId = requireNonEmptyString(accountId, 'accountId', 128);
     return this.storage.withTransaction(async (tx) => {
-      const acct = await tx.getAccount(accountId);
-      if (!acct) throw new NotFoundError('Account', accountId);
-      return tx.listAccountEntries(accountId, limit);
+      const acct = await tx.getAccount(cleanId);
+      if (!acct) throw new NotFoundError('Account', cleanId);
+      return tx.listAccountEntries(cleanId, limit);
     });
   }
 
@@ -86,28 +117,31 @@ export class LedgerService {
     accountId: string,
     amount: number,
     currency: Currency,
-    description = 'Wallet deposit',
+    description?: string,
   ): Promise<LedgerTransaction> {
+    const cleanId = requireNonEmptyString(accountId, 'accountId', 128);
+    const cleanCurrency = requireCurrency(currency);
+    const cleanDesc = optionalString(description, 'description', 'Wallet deposit');
     this.validateAmount(amount);
-    const treasuryId = `sys_treasury_${currency.toLowerCase()}`;
+    const treasuryId = `sys_treasury_${cleanCurrency.toLowerCase()}`;
 
     return this.executeWithOccRetry(async (tx) => {
-      let treasury = await tx.getAccount(treasuryId);
-      if (!treasury) {
-        treasury = await tx.createAccount({
-          id: treasuryId,
-          ownerId: 'system',
-          type: 'SYSTEM_TREASURY',
-          currency,
-          initialBalance: 0,
-        });
-      }
+      await tx.ensureSystemAccount({
+        id: treasuryId,
+        type: 'SYSTEM_TREASURY',
+        currency: cleanCurrency,
+      });
+      const accounts = await tx.getAccountsForUpdate([cleanId, treasuryId]);
+      const target = accounts.find((a) => a.id === cleanId);
+      if (!target) throw new NotFoundError('Account', cleanId);
+      assertClientAccount(target, 'deposit target');
+
       return this.postTransferInTx(tx, {
         fromAccountId: treasuryId,
-        toAccountId: accountId,
+        toAccountId: cleanId,
         amount,
-        currency,
-        description,
+        currency: cleanCurrency,
+        description: cleanDesc,
         referenceType: 'DEPOSIT',
         referenceId: `dep_${randomUUID().slice(0, 12)}`,
       });
@@ -115,115 +149,37 @@ export class LedgerService {
   }
 
   async transfer(input: TransferInput): Promise<LedgerTransaction> {
+    const fromAccountId = requireNonEmptyString(input.fromAccountId, 'fromAccountId', 128);
+    const toAccountId = requireNonEmptyString(input.toAccountId, 'toAccountId', 128);
+    const currency = requireCurrency(input.currency);
+    const description = optionalString(input.description, 'description', 'Funds transfer');
     this.validateAmount(input.amount);
-    if (input.fromAccountId === input.toAccountId) {
+    if (fromAccountId === toAccountId) {
       throw new ValidationError('Source and destination accounts must differ');
     }
 
-    return this.executeWithOccRetry((tx) => this.postTransferInTx(tx, input));
+    return this.executeWithOccRetry(async (tx) => {
+      const locked = await tx.getAccountsForUpdate([fromAccountId, toAccountId]);
+      const fromAcct = locked.find((a) => a.id === fromAccountId);
+      const toAcct = locked.find((a) => a.id === toAccountId);
+      if (!fromAcct) throw new NotFoundError('Account', fromAccountId);
+      if (!toAcct) throw new NotFoundError('Account', toAccountId);
+      assertClientAccount(fromAcct, 'transfer source');
+      assertClientAccount(toAcct, 'transfer destination');
+
+      return this.postTransferInTx(tx, {
+        fromAccountId,
+        toAccountId,
+        amount: input.amount,
+        currency,
+        description,
+        referenceType: 'TRANSFER',
+      });
+    });
   }
 
-  /**
-   * Executes a double-entry transfer inside an existing ACID transaction context
-   * and atomically enqueues outbox webhook events.
-   */
   async postTransferInTx(tx: TxContext, input: TransferInput): Promise<LedgerTransaction> {
-    this.validateAmount(input.amount);
-    if (input.fromAccountId === input.toAccountId) {
-      throw new ValidationError('Source and destination accounts must differ');
-    }
-
-    // Lock accounts in deterministic ID order to prevent deadlocks
-    const accounts = await tx.getAccountsForUpdate([input.fromAccountId, input.toAccountId]);
-    const fromAcct = accounts.find((a) => a.id === input.fromAccountId);
-    const toAcct = accounts.find((a) => a.id === input.toAccountId);
-
-    if (!fromAcct) throw new NotFoundError('Account', input.fromAccountId);
-    if (!toAcct) throw new NotFoundError('Account', input.toAccountId);
-
-    if (fromAcct.currency !== input.currency || toAcct.currency !== input.currency) {
-      throw new ValidationError('Currency mismatch between accounts and transfer', {
-        fromCurrency: fromAcct.currency,
-        toCurrency: toAcct.currency,
-        transferCurrency: input.currency,
-      });
-    }
-
-    // System treasury and FX treasury accounts are contra-asset accounts allowed to go negative
-    if (fromAcct.type !== 'SYSTEM_TREASURY' && fromAcct.type !== 'FX_TREASURY' && fromAcct.balance < input.amount) {
-      throw new InsufficientFundsError(fromAcct.id, fromAcct.balance, input.amount);
-    }
-
-    const newFromBalance = fromAcct.balance - input.amount;
-    const newToBalance = toAcct.balance + input.amount;
-
-    const fromUpdated = await tx.updateAccountBalanceOCC(
-      fromAcct.id,
-      newFromBalance,
-      fromAcct.version,
-    );
-    if (!fromUpdated) {
-      throw new ConcurrencyConflictError(`OCC conflict updating account ${fromAcct.id}`);
-    }
-
-    const toUpdated = await tx.updateAccountBalanceOCC(toAcct.id, newToBalance, toAcct.version);
-    if (!toUpdated) {
-      throw new ConcurrencyConflictError(`OCC conflict updating account ${toAcct.id}`);
-    }
-
-    const txId = `txn_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    const ledgerTx = await tx.insertTransaction({
-      id: txId,
-      referenceType: input.referenceType ?? 'TRANSFER',
-      referenceId: input.referenceId ?? txId,
-      description: input.description ?? 'Funds transfer',
-      entries: [
-        {
-          id: `ent_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
-          transactionId: txId,
-          accountId: fromAcct.id,
-          direction: 'DEBIT',
-          amount: input.amount,
-          currency: input.currency,
-          balanceAfter: newFromBalance,
-        },
-        {
-          id: `ent_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
-          transactionId: txId,
-          accountId: toAcct.id,
-          direction: 'CREDIT',
-          amount: input.amount,
-          currency: input.currency,
-          balanceAfter: newToBalance,
-        },
-      ],
-    });
-
-    // Double-entry invariant assertion
-    const debits = ledgerTx.entries
-      .filter((e) => e.direction === 'DEBIT')
-      .reduce((s, e) => s + e.amount, 0);
-    const credits = ledgerTx.entries
-      .filter((e) => e.direction === 'CREDIT')
-      .reduce((s, e) => s + e.amount, 0);
-    if (debits !== credits) {
-      throw new Error(`Double-entry invariant violated: debits=${debits} credits=${credits}`);
-    }
-
-    // Transactional Outbox: emit webhook event inside the same DB transaction
-    const eventType =
-      input.referenceType === 'DEPOSIT' ? 'wallet.deposit.succeeded' : 'transfer.succeeded';
-    await this.enqueueOutboxInTx(tx, eventType, {
-      transactionId: ledgerTx.id,
-      referenceType: ledgerTx.referenceType,
-      referenceId: ledgerTx.referenceId,
-      fromAccountId: fromAcct.id,
-      toAccountId: toAcct.id,
-      amount: input.amount,
-      currency: input.currency,
-    });
-
-    return ledgerTx;
+    return postDoubleEntryTransferInTx(tx, input);
   }
 
   async enqueueOutboxInTx(
@@ -231,27 +187,7 @@ export class LedgerService {
     eventType: string,
     data: Record<string, unknown>,
   ): Promise<void> {
-    const endpoints = await tx.listActiveWebhookEndpointsForEvent(eventType);
-    if (endpoints.length === 0) return;
-
-    const now = new Date().toISOString();
-    const payload = JSON.stringify({
-      id: `evt_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
-      type: eventType,
-      createdAt: now,
-      data,
-    });
-
-    for (const ep of endpoints) {
-      await tx.enqueueWebhookEvent({
-        id: `whk_msg_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
-        endpointId: ep.id,
-        eventType,
-        payload,
-        maxAttempts: 5,
-        nextAttemptAt: now,
-      });
-    }
+    return enqueueOutboxEventInTx(tx, eventType, data);
   }
 
   // ==========================================
@@ -266,66 +202,72 @@ export class LedgerService {
     exchangeRate: number; // e.g. 1 USD = 0.92 EUR
     description?: string;
   }): Promise<{ fromTx: LedgerTransaction; toTx: LedgerTransaction; toAmount: number }> {
+    const fromAccountId = requireNonEmptyString(input.fromAccountId, 'fromAccountId', 128);
+    const toAccountId = requireNonEmptyString(input.toAccountId, 'toAccountId', 128);
+    const fromCurrency = requireCurrency(input.fromCurrency, 'fromCurrency');
+    const toCurrency = requireCurrency(input.toCurrency, 'toCurrency');
     this.validateAmount(input.fromAmount);
-    if (input.fromCurrency === input.toCurrency) {
+    if (fromAccountId === toAccountId) {
+      throw new ValidationError('Source and destination accounts must differ');
+    }
+    if (fromCurrency === toCurrency) {
       throw new ValidationError('Base and target currencies must differ for FX transfer');
     }
-    if (typeof input.exchangeRate !== 'number' || input.exchangeRate <= 0) {
-      throw new ValidationError('Exchange rate must be a positive number');
+    if (
+      typeof input.exchangeRate !== 'number' ||
+      !Number.isFinite(input.exchangeRate) ||
+      input.exchangeRate <= 0
+    ) {
+      throw new ValidationError('Exchange rate must be a finite positive number');
     }
 
     const toAmount = Math.round(input.fromAmount * input.exchangeRate);
-    if (toAmount <= 0) {
-      throw new ValidationError('Calculated target amount must be at least 1 minor unit');
+    if (!Number.isSafeInteger(toAmount) || toAmount <= 0) {
+      throw new ValidationError('Calculated target amount must be a positive safe integer');
     }
+    const cleanDesc =
+      input.description !== undefined ? optionalString(input.description, 'description', '') : undefined;
 
-    const fxBaseId = `sys_fx_${input.fromCurrency.toLowerCase()}`;
-    const fxTargetId = `sys_fx_${input.toCurrency.toLowerCase()}`;
+    const fxBaseId = `sys_fx_${fromCurrency.toLowerCase()}`;
+    const fxTargetId = `sys_fx_${toCurrency.toLowerCase()}`;
     const fxGroupId = `fx_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
 
     return this.executeWithOccRetry(async (tx) => {
-      // Ensure FX contra accounts exist
-      let fxBase = await tx.getAccount(fxBaseId);
-      if (!fxBase) {
-        fxBase = await tx.createAccount({
-          id: fxBaseId,
-          ownerId: 'system',
-          type: 'FX_TREASURY',
-          currency: input.fromCurrency,
-          initialBalance: 0,
-        });
-      }
-      let fxTarget = await tx.getAccount(fxTargetId);
-      if (!fxTarget) {
-        fxTarget = await tx.createAccount({
-          id: fxTargetId,
-          ownerId: 'system',
-          type: 'FX_TREASURY',
-          currency: input.toCurrency,
-          initialBalance: 0,
-        });
+      // Canonical ID order prevents PostgreSQL ON CONFLICT deadlocks on concurrent opposing FX legs.
+      const fxSystemAccounts = [
+        { id: fxBaseId, type: 'FX_TREASURY' as const, currency: fromCurrency },
+        { id: fxTargetId, type: 'FX_TREASURY' as const, currency: toCurrency },
+      ].sort((a, b) => a.id.localeCompare(b.id));
+      for (const sysAcct of fxSystemAccounts) {
+        await tx.ensureSystemAccount(sysAcct);
       }
 
-      // Leg 1: debit sender in fromCurrency, credit sys_fx_<fromCurrency>
+      const participants = await tx.getAccountsForUpdate([fromAccountId, toAccountId, fxBaseId, fxTargetId]);
+      const srcAcct = participants.find((a) => a.id === fromAccountId);
+      const dstAcct = participants.find((a) => a.id === toAccountId);
+      if (!srcAcct) throw new NotFoundError('Account', fromAccountId);
+      if (!dstAcct) throw new NotFoundError('Account', toAccountId);
+      assertClientAccount(srcAcct, 'FX source');
+      assertClientAccount(dstAcct, 'FX destination');
+
       const fromTx = await this.postTransferInTx(tx, {
-        fromAccountId: input.fromAccountId,
+        fromAccountId,
         toAccountId: fxBaseId,
         amount: input.fromAmount,
-        currency: input.fromCurrency,
+        currency: fromCurrency,
         referenceType: 'FX_TRANSFER',
         referenceId: fxGroupId,
-        description: input.description ?? `FX Leg 1: ${input.fromAmount} ${input.fromCurrency}`,
+        description: cleanDesc ?? `FX Leg 1: ${input.fromAmount} ${fromCurrency}`,
       });
 
-      // Leg 2: debit sys_fx_<toCurrency>, credit recipient in toCurrency
       const toTx = await this.postTransferInTx(tx, {
         fromAccountId: fxTargetId,
-        toAccountId: input.toAccountId,
+        toAccountId,
         amount: toAmount,
-        currency: input.toCurrency,
+        currency: toCurrency,
         referenceType: 'FX_TRANSFER',
         referenceId: fxGroupId,
-        description: input.description ?? `FX Leg 2: ${toAmount} ${input.toCurrency}`,
+        description: cleanDesc ?? `FX Leg 2: ${toAmount} ${toCurrency}`,
       });
 
       await this.enqueueOutboxInTx(tx, 'fx_transfer.completed', {
@@ -333,9 +275,9 @@ export class LedgerService {
         fromTxId: fromTx.id,
         toTxId: toTx.id,
         fromAmount: input.fromAmount,
-        fromCurrency: input.fromCurrency,
+        fromCurrency,
         toAmount,
-        toCurrency: input.toCurrency,
+        toCurrency,
         exchangeRate: input.exchangeRate,
       });
 
@@ -353,41 +295,65 @@ export class LedgerService {
     currency: Currency;
     timeoutSeconds?: number;
   }): Promise<PaymentHold> {
+    const customerAccountId = requireNonEmptyString(input.customerAccountId, 'customerAccountId', 128);
+    const merchantAccountId = requireNonEmptyString(input.merchantAccountId, 'merchantAccountId', 128);
+    if (customerAccountId === merchantAccountId) {
+      throw new ValidationError('Customer and merchant accounts must differ');
+    }
+    const currency = requireCurrency(input.currency);
     this.validateAmount(input.amount);
-    const holdId = `hld_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
-    const escrowAccountId = `escrow_${input.currency.toLowerCase()}`;
+
     const timeoutSec = input.timeoutSeconds ?? 7 * 86400; // 7 days default
+    if (
+      typeof timeoutSec !== 'number' ||
+      !Number.isFinite(timeoutSec) ||
+      timeoutSec <= 0 ||
+      timeoutSec > 30 * 86400
+    ) {
+      throw new ValidationError('timeoutSeconds must be a finite number between 1 and 2592000');
+    }
+
+    const holdId = `hld_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const escrowAccountId = `escrow_${currency.toLowerCase()}`;
     const expiresAt = new Date(Date.now() + timeoutSec * 1000).toISOString();
 
     return this.executeWithOccRetry(async (tx) => {
-      let escrow = await tx.getAccount(escrowAccountId);
-      if (!escrow) {
-        escrow = await tx.createAccount({
-          id: escrowAccountId,
-          ownerId: 'system',
-          type: 'ESCROW_HOLD',
-          currency: input.currency,
-          initialBalance: 0,
+      await tx.ensureSystemAccount({
+        id: escrowAccountId,
+        type: 'ESCROW_HOLD',
+        currency,
+      });
+      const accounts = await tx.getAccountsForUpdate([customerAccountId, merchantAccountId, escrowAccountId]);
+      const customer = accounts.find((a) => a.id === customerAccountId);
+      const merchant = accounts.find((a) => a.id === merchantAccountId);
+      if (!customer) throw new NotFoundError('Account', customerAccountId);
+      if (!merchant) throw new NotFoundError('Account', merchantAccountId);
+      assertClientAccount(customer, 'hold customer');
+      assertClientAccount(merchant, 'hold merchant');
+
+      if (merchant.currency !== currency) {
+        throw new ValidationError('Merchant account currency mismatch', {
+          merchantCurrency: merchant.currency,
+          holdCurrency: currency,
         });
       }
 
-      // Post transfer into escrow to guarantee funds availability
       await this.postTransferInTx(tx, {
-        fromAccountId: input.customerAccountId,
+        fromAccountId: customerAccountId,
         toAccountId: escrowAccountId,
         amount: input.amount,
-        currency: input.currency,
+        currency,
         referenceType: 'AUTHORIZATION_HOLD',
         referenceId: holdId,
-        description: `Authorization hold for ${input.amount} ${input.currency}`,
+        description: `Authorization hold for ${input.amount} ${currency}`,
       });
 
       const hold = await tx.createHold({
         id: holdId,
-        customerAccountId: input.customerAccountId,
-        merchantAccountId: input.merchantAccountId,
+        customerAccountId,
+        merchantAccountId,
         amount: input.amount,
-        currency: input.currency,
+        currency,
         expiresAt,
       });
 
@@ -403,17 +369,28 @@ export class LedgerService {
   }
 
   async captureHold(holdId: string, captureAmount?: number): Promise<PaymentHold> {
+    const cleanHoldId = requireNonEmptyString(holdId, 'holdId', 128);
+    if (captureAmount !== undefined) {
+      this.validateAmount(captureAmount);
+    }
     const escrowAccountId = (currency: Currency) => `escrow_${currency.toLowerCase()}`;
 
-    return this.executeWithOccRetry(async (tx) => {
-      const hold = await tx.getHold(holdId);
-      if (!hold) throw new NotFoundError('PaymentHold', holdId);
+    const nested = this.storage.inTransaction();
+    let expiredDetected = false;
+
+    const result = await this.executeWithOccRetry(async (tx) => {
+      const hold = await tx.getHoldForUpdate(cleanHoldId);
+      if (!hold) throw new NotFoundError('PaymentHold', cleanHoldId);
       if (hold.status !== 'HELD') {
-        throw new InvalidStateError(`Hold '${holdId}' cannot be captured in status '${hold.status}'`);
+        throw new InvalidStateError(`Hold '${cleanHoldId}' cannot be captured in status '${hold.status}'`);
       }
       if (new Date(hold.expiresAt).getTime() < Date.now()) {
-        await tx.updateHold(holdId, 'EXPIRED');
-        throw new InvalidStateError(`Hold '${holdId}' has expired and cannot be captured`);
+        if (nested) {
+          throw new HoldExpiredError(cleanHoldId);
+        }
+        await expireAndReleaseHoldInTx(tx, cleanHoldId);
+        expiredDetected = true;
+        return hold;
       }
 
       const toCapture = captureAmount ?? hold.amount;
@@ -423,8 +400,13 @@ export class LedgerService {
       }
 
       const escrowId = escrowAccountId(hold.currency);
+      await tx.ensureSystemAccount({
+        id: escrowId,
+        type: 'ESCROW_HOLD',
+        currency: hold.currency,
+      });
+      await tx.getAccountsForUpdate([escrowId, hold.merchantAccountId, hold.customerAccountId]);
 
-      // Settle captured amount: debit escrow, credit merchant
       const captureTx = await this.postTransferInTx(tx, {
         fromAccountId: escrowId,
         toAccountId: hold.merchantAccountId,
@@ -435,7 +417,6 @@ export class LedgerService {
         description: `Hold capture of ${toCapture} ${hold.currency}`,
       });
 
-      // If partial capture, release uncaptured remainder back to customer
       const remainder = hold.amount - toCapture;
       if (remainder > 0) {
         await this.postTransferInTx(tx, {
@@ -460,19 +441,30 @@ export class LedgerService {
 
       return updated;
     });
+
+    if (expiredDetected) {
+      throw new HoldExpiredError(cleanHoldId);
+    }
+    return result;
   }
 
   async voidHold(holdId: string): Promise<PaymentHold> {
+    const cleanHoldId = requireNonEmptyString(holdId, 'holdId', 128);
     return this.executeWithOccRetry(async (tx) => {
-      const hold = await tx.getHold(holdId);
-      if (!hold) throw new NotFoundError('PaymentHold', holdId);
+      const hold = await tx.getHoldForUpdate(cleanHoldId);
+      if (!hold) throw new NotFoundError('PaymentHold', cleanHoldId);
       if (hold.status !== 'HELD') {
-        throw new InvalidStateError(`Hold '${holdId}' cannot be voided in status '${hold.status}'`);
+        throw new InvalidStateError(`Hold '${cleanHoldId}' cannot be voided in status '${hold.status}'`);
       }
 
       const escrowId = `escrow_${hold.currency.toLowerCase()}`;
+      await tx.ensureSystemAccount({
+        id: escrowId,
+        type: 'ESCROW_HOLD',
+        currency: hold.currency,
+      });
+      await tx.getAccountsForUpdate([escrowId, hold.customerAccountId]);
 
-      // Release all held funds back to customer
       await this.postTransferInTx(tx, {
         fromAccountId: escrowId,
         toAccountId: hold.customerAccountId,
@@ -502,9 +494,22 @@ export class LedgerService {
     amount?: number;
     reason?: string;
   }): Promise<Refund> {
+    const transactionId = requireNonEmptyString(input.transactionId, 'transactionId', 128);
+    if (input.amount !== undefined) {
+      this.validateAmount(input.amount);
+    }
+    const reason = optionalString(input.reason, 'reason', `Refund for txn ${transactionId}`, 256);
+
     return this.executeWithOccRetry(async (tx) => {
-      const originalTx = await tx.getTransaction(input.transactionId);
-      if (!originalTx) throw new NotFoundError('Transaction', input.transactionId);
+      const originalTx = await tx.getTransactionForUpdate(transactionId);
+      if (!originalTx) throw new NotFoundError('Transaction', transactionId);
+
+      if (!REFUNDABLE_REFERENCE_TYPES.has(originalTx.referenceType)) {
+        throw new InvalidStateError(
+          `Transactions of type '${originalTx.referenceType}' cannot be refunded directly`,
+          { referenceType: originalTx.referenceType },
+        );
+      }
 
       const debitEntry = originalTx.entries.find((e) => e.direction === 'DEBIT');
       const creditEntry = originalTx.entries.find((e) => e.direction === 'CREDIT');
@@ -512,11 +517,18 @@ export class LedgerService {
         throw new ValidationError('Original transaction does not have matching entries');
       }
 
+      // For captured escrow settlements, return refunded funds to the originating customer, not escrow pool
+      let refundRecipientAccountId = debitEntry.accountId;
+      if (originalTx.referenceType === 'HOLD_CAPTURE') {
+        const hold = await tx.getHoldForUpdate(originalTx.referenceId);
+        if (!hold) throw new NotFoundError('PaymentHold', originalTx.referenceId);
+        refundRecipientAccountId = hold.customerAccountId;
+      }
+
       const originalAmount = debitEntry.amount;
       const currency = debitEntry.currency;
 
-      // Check existing refunds
-      const priorRefunds = await tx.listRefundsForTransaction(input.transactionId);
+      const priorRefunds = await tx.listRefundsForTransaction(transactionId);
       const totalRefunded = priorRefunds.reduce((sum, r) => sum + r.amount, 0);
 
       const toRefund = input.amount ?? (originalAmount - totalRefunded);
@@ -528,32 +540,31 @@ export class LedgerService {
         );
       }
 
-      // Reversal transfer: debit the original recipient, credit the original sender
       const refundLedgerTx = await this.postTransferInTx(tx, {
         fromAccountId: creditEntry.accountId, // merchant
-        toAccountId: debitEntry.accountId,    // customer
+        toAccountId: refundRecipientAccountId, // customer
         amount: toRefund,
         currency,
         referenceType: 'REFUND',
-        referenceId: input.transactionId,
-        description: input.reason ?? `Refund for txn ${input.transactionId}`,
+        referenceId: transactionId,
+        description: reason,
       });
 
       const refundId = `ref_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
       const refund = await tx.createRefund({
         id: refundId,
-        originalTransactionId: input.transactionId,
+        originalTransactionId: transactionId,
         fromAccountId: creditEntry.accountId,
-        toAccountId: debitEntry.accountId,
+        toAccountId: refundRecipientAccountId,
         amount: toRefund,
         currency,
-        reason: input.reason ?? 'customer_requested',
+        reason,
         transactionId: refundLedgerTx.id,
       });
 
       await this.enqueueOutboxInTx(tx, 'payment.refunded', {
         refundId: refund.id,
-        originalTransactionId: input.transactionId,
+        originalTransactionId: transactionId,
         amount: toRefund,
         currency,
         refundTransactionId: refundLedgerTx.id,
@@ -564,18 +575,6 @@ export class LedgerService {
   }
 
   private async executeWithOccRetry<T>(fn: (tx: TxContext) => Promise<T>): Promise<T> {
-    let attempt = 0;
-    while (true) {
-      attempt++;
-      try {
-        return await this.storage.withTransaction(fn);
-      } catch (err) {
-        if (err instanceof ConcurrencyConflictError && attempt < this.maxOccRetries) {
-          continue;
-        }
-        throw err;
-      }
-    }
+    return runWithOccRetry(this.storage, fn, this.maxOccRetries);
   }
 }
-

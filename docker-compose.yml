@@ -2,29 +2,34 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: ledger
-      POSTGRES_PASSWORD: REMOVED_COMPOSE_PASS
-      POSTGRES_DB: ledger_db
+      POSTGRES_USER: ${POSTGRES_USER:-ledger}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-ledger_db}
     ports:
       - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ledger -d ledger_db"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ledger} -d ${POSTGRES_DB:-ledger_db}"]
       interval: 5s
       timeout: 5s
       retries: 5
 
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-
   api:
     build: .
+    image: ghcr.io/chiru9030/resilient-payment-ledger-gateway:v1.0.0
+    restart: unless-stopped
     environment:
       SERVICE_ROLE: api
-      PORT: 3000
-      DATABASE_URL: postgres://ledger:REMOVED_COMPOSE_PASS@postgres:5432/ledger_db
-      REDIS_URL: redis://redis:6379
+      PORT: "3000"
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-ledger}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-ledger_db}
+      POSTGRES_SSL: ${POSTGRES_SSL:-false}
+      API_KEY: ${API_KEY:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000}
     ports:
       - "3000:3000"
     depends_on:
@@ -33,20 +38,45 @@ services:
 
   webhook-worker:
     build: .
+    image: ghcr.io/chiru9030/resilient-payment-ledger-gateway:v1.0.0
+    restart: unless-stopped
     environment:
       SERVICE_ROLE: webhook-worker
-      DATABASE_URL: postgres://ledger:REMOVED_COMPOSE_PASS@postgres:5432/ledger_db
-      REDIS_URL: redis://redis:6379
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-ledger}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-ledger_db}
+      POSTGRES_SSL: ${POSTGRES_SSL:-false}
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/gateway-worker-ready || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
     depends_on:
       postgres:
         condition: service_healthy
 
   billing-worker:
     build: .
+    image: ghcr.io/chiru9030/resilient-payment-ledger-gateway:v1.0.0
+    restart: unless-stopped
     environment:
       SERVICE_ROLE: billing-worker
-      DATABASE_URL: postgres://ledger:REMOVED_COMPOSE_PASS@postgres:5432/ledger_db
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-ledger}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-ledger_db}
+      POSTGRES_SSL: ${POSTGRES_SSL:-false}
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/gateway-worker-ready || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
     depends_on:
       postgres:
         condition: service_healthy
 
+volumes:
+  pgdata:

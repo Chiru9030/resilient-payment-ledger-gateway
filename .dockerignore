@@ -1,0 +1,9 @@
+.git
+.env
+node_modules
+dist
+*.db
+*.db-wal
+*.db-shm
+*.log
+coverage
