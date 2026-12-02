@@ -4,9 +4,19 @@
 [![Version](https://img.shields.io/badge/version-1.0.0-green.svg)](package.json)
 [![Node](https://img.shields.io/badge/node->=22.0.0-blue.svg)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/typescript-5.7.2-blue.svg)](https://www.typescriptlang.org/)
-[![License: MIT](LICENSE)](LICENSE)
+[![Docker](https://img.shields.io/badge/Docker-Non--Root_UID_1000-2496ED?logo=docker&logoColor=white)](Dockerfile)
+[![Kubernetes](https://img.shields.io/badge/Kubernetes-StatefulSet_%2B_PVC-326CE5?logo=kubernetes&logoColor=white)](k8s/statefulset.yaml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A production-grade, enterprise payment gateway, double-entry ledger platform, and **embedded jQuery Ledger Console UI** built with **TypeScript**, **Node.js 22**, and **PostgreSQL / SQLite WAL**. Engineered around financial correctness, zero float drift, strict request idempotency, sorted-row + OCC concurrency controls, two-phase **Authorize & Capture**, **Refunds & Reversals**, **Multi-Currency FX conversions**, SSRF-protected signed webhook delivery, and `/healthz` / `/readyz` / `/metrics` observability.
+
+---
+
+## Live Demo & Screenshot
+
+![LedgerCore Live Demo](docs/demo.gif)
+
+![LedgerCore Console](docs/screenshot.png)
 
 ---
 
